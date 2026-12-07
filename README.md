@@ -76,5 +76,9 @@ Saved as PNGs in `plots/` (set `in.plotDir = ''` to skip saving):
 
 ### Economics and emissions
 28. **Capex:** $50/kWh-e total system, from the graphite-TPV TEA at >1 GWh scale. kWh-e is the electricity from one full discharge per block, taken from the 3D run. No O&M or replacements; 30 years at a 7 % real discount rate.
-29. **Average emissions factor:** charging CO2 uses the fixed average factor (911.4 lb/MWh). The RFCW non-baseload (marginal) rate is 1,757 lb/MWh and would roughly double charging CO2.
-30. **Monte Carlo:** 100 random outage years per scenario, seed 1.
+29. **Carbon costs:** charging CO₂ is priced two ways, as reporting lines only (not added into the charging cost): a $449/t carbon cost metric and a $283/t mean social cost of carbon [TEAM].
+30. **LCOE:** (annualized capex + annual charging cost + downtime cost) ÷ annual electricity delivered by the TPV cells. Strictly this is a levelized cost of storage. No O&M or replacements are included, so it is a lower bound. Versions adding the $283/t and $449/t carbon costs are also reported, as is the same annual cost divided by electric capacity (2,703 MWh_e) instead of energy delivered.
+30a. **Downtime cost:** $1,900 per minute of expected downtime [TEAM]. Expected downtime = unserved energy ÷ mean facility load (907 MW), i.e. full-outage-equivalent minutes. A partial shortfall counts proportionally.
+31. **Diesel baseline CO2:** the status quo gensets carry the full outage load, plus 12 monthly load tests a year of 30 min at 30 % of nameplate (taken as the 970 MW facility peak), per NFPA 99/110. Emissions use EPA AP-42 Table 3.4-1 for large stationary diesel engines: 1.16 lb CO2/hp-hr ≈ 0.706 t/MWh. Engine output is treated as electrical output, which slightly understates diesel CO2.
+32. **Average emissions factor:** charging CO2 uses the fixed average factor (911.4 lb/MWh). The RFCW non-baseload (marginal) rate is 1,757 lb/MWh and would roughly double charging CO2.
+33. **Monte Carlo:** 100 random outage years per scenario, seed 1.

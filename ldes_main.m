@@ -33,7 +33,13 @@
 %           Using Graphite and Tin", arXiv:2106.07624v2 (2021): system cost ~$50/kWh-e at
 %           >1 GWh scale (energy-only CPE <$20/kWh-e), lifetime >30 yr.
 %   [OMB]   OMB M-25-23 (2025) reinstated Circular A-94 (1992): 7 % real discount rate.
-%   [TEAM]  Outage duration scenarios (median / bad / catastrophic), provided by the project team.
+%   [AP42]  US EPA AP-42, Section 3.4 (Large Stationary Diesel Engines), Table 3.4-1:
+%           CO2 1.16 lb/hp-hr power output (rating B).
+%   [NFPA]  Monthly emergency generator load test: >= 30 continuous min at >= 30 % of
+%           nameplate (NFPA 99 6.4.4.1 / NFPA 110, as summarised by The Joint Commission).
+%   [TEAM]  Outage duration scenarios (median / bad / catastrophic) and carbon cost values
+%           ($449/t carbon cost, $283/t mean social cost of carbon) and downtime cost
+%           ($1,900/min), provided by the project team.
 
 clear; clc; close all;
 
@@ -84,6 +90,26 @@ in.allowExport      = false;        % price-driven discharge only offsets the da
 
 % --- Emissions [eGRID] ---------------------------------------------------------
 in.EF_t_per_kWh = 911.4 * 0.45359237e-3 / 1000;  % 911.4 lb/MWh -> 4.134e-4 t CO2/kWh (RFCW)
+
+% --- Carbon cost metrics [TEAM] -----------------------------------------------------
+% Applied to the CO2 from charging electricity (metric tonnes). Reported alongside, not
+% added into, the electricity cost.
+in.carbonPrice_USD_per_t = 449;    % $/metric ton CO2, carbon cost metric
+in.SCC_mean_USD_per_t    = 283;    % $/metric ton CO2, mean social cost of carbon
+
+% --- Downtime cost [TEAM] ------------------------------------------------------------
+% Cost of the data center being down, charged on expected downtime = unserved energy
+% divided by the mean facility load (full-outage-equivalent minutes per year).
+in.downtimeCost_USD_per_min = 1900;  % $ per minute of downtime
+
+% --- Diesel baseline (status quo backup) ------------------------------------------
+% CO2 the data center would emit with diesel gensets instead of the LDES: the gensets
+% carry the full outage load, plus routine monthly load tests.
+in.diesel.EF_t_per_kWh = 1.16 * 0.45359237e-3 / 0.745699872;  % [AP42] 1.16 lb CO2/hp-hr
+                                   % (large stationary diesel, output basis) -> 7.06e-4 t/kWh
+in.diesel.testsPerYr   = 12;       % [NFPA] monthly load test
+in.diesel.testHours    = 0.5;      % [NFPA] at least 30 continuous minutes
+in.diesel.testLoadFrac = 0.30;     % [NFPA] at least 30 % of nameplate; nameplate = facility peak
 
 % --- Battery: sized to the data center ---------------------------------------------
 % The battery is N identical blocks, each exactly as modelled in thermal_block_3D_full.m
@@ -243,6 +269,16 @@ Cap = in.batt.capacity_kWh;
 if strcmpi(in.batt.costBasis, 'electric'), capex = in.batt.cost_per_kWh*Ee_full_kWh;
 else,                                      capex = in.batt.cost_per_kWh*Cap; end
 crf = in.batt.discount*(1+in.batt.discount)^in.batt.life_yr / ((1+in.batt.discount)^in.batt.life_yr - 1);
+% LCOE of the LDES = (annualized capex + annual charging cost) / annual electricity delivered.
+% (Strictly a levelized cost of storage; no O&M or replacements are included.)
+downMin  = @(x) 60*avg(x.R,'unserved_kWh')/mean(load_kW);          % expected downtime, min/yr
+downCost = @(x) in.downtimeCost_USD_per_min*downMin(x);            % $/yr
+% cp = carbon price ($/t, 0 = none); dt = 1 to include downtime cost
+annCost  = @(x, cp, dt) capex*crf + avg(x.R,'chargeCost_USD') + cp*avg(x.R,'CO2_t') + dt*downCost(x);  % $/yr
+lcoe     = @(x, cp, dt) 1000*annCost(x, cp, dt) / max(avg(x.R,'Eel_kWh'), eps);  % $/MWh delivered
+capCost  = @(x, cp, dt) 1000*annCost(x, cp, dt) / Ee_full_kWh;    % $/yr per MWh_e of capacity
+dieselTest_kWh = in.diesel.testsPerYr*in.diesel.testHours*in.diesel.testLoadFrac*max(load_kW);
+dieselCO2 = @(x) in.diesel.EF_t_per_kWh*(avg(x.R,'outageLoad_kWh') + dieselTest_kWh);                              % t/yr
 
 fprintf('\n================== ANNUAL RESULTS BY DISPATCH CASE AND OUTAGE SCENARIO ==================\n');
 fprintf('Battery: %d blocks, %.2f GWh_th, charging %.0f MW, peak TPV %.0f MW, self-discharge %.2f %%/day at full\n', ...
@@ -257,12 +293,22 @@ rows = { ...  % label, value function, format ('fmt' = integer with thousands se
   'Outages simulated (mean/yr)',            @(x) mean(x.nOut),                     '%.2f'
   'Grid-out hours (h/yr)',                  @(x) avg(x.R,'outageHours'),           '%.2f'
   '--- Requested outputs ---',              [],                                    ''
+  'Expected downtime (min/yr)',             downMin,                               '%.1f'
+  sprintf('Downtime cost @ $%g/min ($/yr)', in.downtimeCost_USD_per_min), downCost, 'fmt'
+  'LCOE excl. downtime ($/MWh)',            @(x) lcoe(x, 0, 0),                    'fmt'
+  'LCOE incl. downtime ($/MWh)',            @(x) lcoe(x, 0, 1),                    'fmt'
+  sprintf('LCOE+downtime+carbon $%g/t ($/MWh)', in.SCC_mean_USD_per_t),    @(x) lcoe(x, in.SCC_mean_USD_per_t, 1),    'fmt'
+  sprintf('LCOE+downtime+carbon $%g/t ($/MWh)', in.carbonPrice_USD_per_t), @(x) lcoe(x, in.carbonPrice_USD_per_t, 1), 'fmt'
+  'Cost per MWh_e capacity incl. downtime ($/MWh-yr)', @(x) capCost(x, 0, 1),     'fmt'
   'Annual cost of charging elec. ($)',      @(x) avg(x.R,'chargeCost_USD'),        'fmt'
   'Unserved load (kWh/yr)',                 @(x) avg(x.R,'unserved_kWh'),          'fmt'
   '   P95 (kWh/yr)',                        @(x) pct(col(x.R,'unserved_kWh'),95),  'fmt'
   '   worst year (kWh/yr)',                 @(x) max(col(x.R,'unserved_kWh')),     'fmt'
   '   % of load during outages',            @(x) 100*avg(x.R,'unserved_kWh')/max(avg(x.R,'outageLoad_kWh'),eps), '%.2f'
   'Annual CO2 from charging elec. (t)',     @(x) avg(x.R,'CO2_t'),                 '%.1f'
+  'Diesel baseline CO2 (t/yr)',             dieselCO2,                             '%.1f'
+  sprintf('Carbon cost @ $%g/t ($/yr)', in.carbonPrice_USD_per_t), @(x) in.carbonPrice_USD_per_t*avg(x.R,'CO2_t'), 'fmt'
+  sprintf('Social cost @ $%g/t, mean ($/yr)', in.SCC_mean_USD_per_t), @(x) in.SCC_mean_USD_per_t*avg(x.R,'CO2_t'), 'fmt'
   '--- Supporting ---',                     [],                                    ''
   'Load during outages (kWh/yr)',           @(x) avg(x.R,'outageLoad_kWh'),        'fmt'
   'Charging electricity (kWh/yr)',          @(x) avg(x.R,'Echarge_kWh'),           'fmt'
@@ -383,42 +429,38 @@ if in.makePlots
         end
     end
 
-    % Summary: the three requested outputs, case vs case, per scenario
+    % Summary: LCOE, unserved load and CO2, case vs case (CO2 also vs the diesel baseline)
     fig = figure('Name', 'Requested outputs by case', 'Position', [50 50 1500 420]);
-    M = @(name, k) reshape(arrayfun(@(x) avg(x.R, name), res), nS, nC)/k;
-    pan = {'chargeCost_USD', 1e6, 'Annual charging cost ($M)',         'linear', '$%.1fM'
-           'unserved_kWh',   1e3, 'Unserved load (MWh/yr, log scale)',  'log',    'num'
-           'CO2_t',          1e3, 'Charging CO_2 (kt/yr)',             'linear', '%.0f kt'};
+    V   = @(fn) reshape(arrayfun(fn, res), nS, nC);
+    dz  = V(dieselCO2);  dz = dz(:,1)/1e3;              % same outages in every case
+    pan = {V(@(x) lcoe(x,0,1)),                'LCOE incl. downtime ($/MWh, log scale)',           'usd', {}
+           V(@(x) avg(x.R,'unserved_kWh'))/1e3, 'Unserved load (MWh/yr, log scale)',                'num', {}
+           [V(@(x) avg(x.R,'CO2_t'))/1e3, dz], 'CO_2 (kt/yr, log scale)',                          'kt',  {'Diesel baseline'}};
+    clrs3 = [clrs(1:nC,:); 0.45 0.45 0.45];
     for p = 1:3
         subplot(1, 3, p);
-        v = M(pan{p,1}, pan{p,2});
-        islog = strcmp(pan{p,4}, 'log');
-        if islog                                       % bars rise from a floor below the smallest value
-            base = 10^floor(log10(max(min(v(v > 0)), 1e-3)) - 1);
-            vb = max(v, base);
-            hb = bar(vb, 'BaseValue', base);
-        else
-            hb = bar(v);
-        end
-        for c = 1:nC, set(hb(c), 'FaceColor', clrs(c,:)); end
-        set(gca, 'XTick', 1:nS, 'XTickLabel', {sc_.name}, 'YScale', pan{p,4});  grid on;  ylabel(pan{p,3});
-        if islog, ylim([base, 10^ceil(log10(max(vb(:))) + 0.5)]); else, ylim([0 1.4*max(v(:))]); end
-        for c = 1:nC                                    % value labels on top of each bar
+        v = pan{p,1};  nb = size(v,2);
+        base = 10^floor(log10(max(min(v(v > 0)), 1e-3)) - 1);   % bars rise from a floor below the smallest value
+        vb = max(v, base);
+        hb = bar(vb, 'BaseValue', base);
+        for c = 1:nb, set(hb(c), 'FaceColor', clrs3(c,:)); end
+        set(gca, 'XTick', 1:nS, 'XTickLabel', {sc_.name}, 'YScale', 'log');  grid on;  ylabel(pan{p,2});
+        if p == 3, ylim([base, max(vb(:))*10^2.5]); else, ylim([base, max(vb(:))*10^1.3]); end   % room for legends
+        for c = 1:nb                                    % value labels on top of each bar
+            if isprop(hb(c), 'XEndPoints'), xe = hb(c).XEndPoints; else, xe = (1:nS) + (c - (nb + 1)/2)*0.8/nb; end
             for k = 1:nS
-                xb = k + (c - (nC + 1)/2)*0.8/nC;
-                yv = v(k,c);  if islog, yv = max(yv, base); end
-                if islog, yt = yv*1.6; else, yt = yv + 0.02*max(v(:)); end
-                if strcmp(pan{p,5}, 'num')
-                    if v(k,c) >= 100, lbl = fmt(v(k,c)); else, lbl = sprintf('%.2g', v(k,c)); end
-                else
-                    lbl = sprintf(pan{p,5}, v(k,c));
+                switch pan{p,3}
+                    case 'usd', lbl = ['$' fmt(v(k,c))];
+                    case 'kt',  if v(k,c) >= 10, lbl = sprintf('%.0f', v(k,c)); else, lbl = sprintf('%.1f', v(k,c)); end
+                    otherwise,  if v(k,c) >= 100, lbl = fmt(v(k,c)); else, lbl = sprintf('%.2g', v(k,c)); end
                 end
-                text(xb, yt, lbl, 'HorizontalAlignment', 'center', ...
+                text(xe(k), vb(k,c)*1.5, lbl, 'HorizontalAlignment', 'center', ...
                      'VerticalAlignment', 'bottom', 'FontSize', 7);
             end
         end
         if p == 1, legend({in.cases.name}, 'Location', 'northeast'); end
-        title(pan{p,3});
+        if p == 3, legend([{in.cases.name}, pan{p,4}], 'Location', 'northwest'); end
+        title(pan{p,2});
     end
     if ~isempty(in.plotDir), print(fig, fullfile(in.plotDir, 'summary_requested_outputs.png'), '-dpng', '-r130'); end
 
